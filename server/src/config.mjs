@@ -37,6 +37,7 @@ export function loadConfig(env = process.env) {
     gtasksTag: env.GTASKS_TAG ?? "#задача",
     gtasksDefaultList: env.GTASKS_DEFAULT_LIST ?? "",
     gtasksIntervalMin: Math.max(1, Number(env.GTASKS_INTERVAL_MIN ?? 5)),
+    gtasksTimeZone: env.GTASKS_TIME_ZONE ?? "Europe/Moscow",
   }
   if (cfg.sessionSecret.length < 32) {
     throw new Error("SESSION_SECRET должен быть не короче 32 символов (openssl rand -hex 32)")

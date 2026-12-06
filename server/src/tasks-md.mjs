@@ -7,6 +7,7 @@
 
 const LINE = /^(\s*)[-*+] \[([ xX])\] (.*)$/
 const ID = /\s*%%gt:([\w-]+)%%/
+const TODAY_COPY = /\s*%%gt-today:([\w-]+):([01])%%[ \t\r]*$/
 const DUE = /\s*📅\s*(\d{4}-\d{2}-\d{2})/
 const DONE = /\s*✅\s*(\d{4}-\d{2}-\d{2})/
 
@@ -35,6 +36,8 @@ export function parseTaskLine(line) {
   if (!m) return null
   let body = m[3]
   const id = ID.exec(body)?.[1] ?? null
+  const copy = TODAY_COPY.exec(body)
+  body = body.replace(TODAY_COPY, "")
   body = body.replace(ID, "")
   const due = DUE.exec(body)?.[1] ?? null
   body = body.replace(DUE, "")
@@ -47,6 +50,7 @@ export function parseTaskLine(line) {
     due,
     doneDate,
     id,
+    ...(copy && { todayCopy: { id: copy[1], done: copy[2] === "1" } }),
   }
 }
 
@@ -82,6 +86,48 @@ export function taskLines(content) {
     if (t) out.push({ ...t, line: i })
   }
   return out
+}
+
+/** Сортирует соседние задачи, сохраняя заголовки и вложенные строки с их задачей. */
+export function sortTaskBlocks(lines) {
+  const blocks = taskLines(lines.join("\n"))
+    .filter((task) => !task.indent)
+    .map((task) => {
+      let end = task.line + 1
+      for (let i = end; i < lines.length; i++) {
+        if (!lines[i].trim()) continue
+        if (!/^(?: {2}|\t)/.test(lines[i])) break
+        end = i + 1
+      }
+      return { ...task, end, lines: lines.slice(task.line, end) }
+    })
+  const sorted = []
+  let start = 0
+  let cursor = 0
+  while (start < blocks.length) {
+    let end = start + 1
+    while (
+      end < blocks.length &&
+      lines.slice(blocks[end - 1].end, blocks[end].line).every((line) => !line.trim())
+    ) {
+      end++
+    }
+    const group = blocks.slice(start, end)
+    const ordered = [...group].sort((a, b) => {
+      if (a.done !== b.done) return Number(a.done) - Number(b.done)
+      if (a.done || a.due === b.due) return 0
+      if (!a.due) return 1
+      if (!b.due) return -1
+      return a.due.localeCompare(b.due)
+    })
+    for (let i = 0; i < group.length; i++) {
+      sorted.push(...lines.slice(cursor, group[i].line), ...ordered[i].lines)
+      cursor = group[i].end
+    }
+    start = end
+  }
+  sorted.push(...lines.slice(cursor))
+  return sorted
 }
 
 /** Дата YYYY-MM-DD → формат Google Tasks (время Google всё равно отбрасывает). */

@@ -19,11 +19,13 @@ import {
   fromGoogleDate,
   hasTag,
   listFileName,
+  sortTaskBlocks,
   stripTag,
   taskLines,
   toGoogleDue,
 } from "./tasks-md.mjs"
 import { GoogleError } from "./google.mjs"
+import { calendarDate, syncToday, todaySource } from "./tasks-today.mjs"
 
 const SAME = (a, b) => a && b && a.title === b.title && a.done === b.done && a.due === b.due
 
@@ -263,7 +265,7 @@ export class TaskSync {
     const ghToken = await this.tokens.get(owner)
     const folder = this.cfg.gtasksFolder
     const tag = this.cfg.gtasksTag
-    const today = new Date(this.now()).toISOString().slice(0, 10)
+    const today = calendarDate(this.now(), this.cfg.gtasksTimeZone ?? "Europe/Moscow")
     const stats = { created: 0, updated: 0, imported: 0, deleted: 0, pulled: 0 }
 
     /* Obsidian: снимок ветки */
@@ -282,10 +284,16 @@ export class TaskSync {
 
     /* Google: все списки и задачи */
     const lists = await this.google.lists(access)
+    const todayList = lists.find((l) => l.title.toLowerCase() === "today")
+    const todayCopies = []
     const gTasks = new Map() // id -> { task, listId }
     for (const l of lists) {
       for (const t of await this.google.tasks(access, l.id)) {
         if (t.deleted) continue
+        if (l.id === todayList?.id && todaySource(t)) {
+          todayCopies.push(t)
+          continue
+        }
         gTasks.set(t.id, { task: t, listId: l.id })
       }
     }
@@ -365,6 +373,7 @@ export class TaskSync {
       if (inFolder && /\/index\.md$/i.test(path)) continue
       if (path === this.cfg.inboxPath) continue
       for (const t of taskLines(content)) {
+        if (t.todayCopy) continue
         const linked = t.id && (map[t.id] || gTasks.has(t.id))
         if (!inFolder && !hasTag(t.text, tag) && !linked) continue
         const tagged = hasTag(t.text, tag)
@@ -454,6 +463,7 @@ export class TaskSync {
       if (!g) continue // удалены с обеих сторон
       if (m.base && SAME(gFields(g.task), m.base)) {
         await this.google.deleteTask(access, g.listId, id)
+        gTasks.delete(id)
         stats.deleted++
       } else toImport.push(g) // в Google правили — вернём строку
     }
@@ -481,7 +491,54 @@ export class TaskSync {
       stats.imported++
     }
 
-    /* 4. Один коммит со всеми правками заметок */
+    /* 4. Копии в Today и порядок чекбоксов в заметках списков */
+    const currentTodayList = todayList ?? listByTitle.get("today")
+    const todayPath = `${folder}/${listFileName(currentTodayList?.title ?? "Today")}.md`
+    const sources = [...new Set([...gTasks.keys(), ...Object.keys(next)])].flatMap((id) => {
+      const current = next[id]
+      const original = gTasks.get(id)
+      const listId = current?.listId ?? original.listId
+      if (listId === currentTodayList?.id || original?.task.hidden || todaySource(original?.task)) {
+        return []
+      }
+      return [{ id, ...(current?.base ?? gFields(original.task)), notes: original?.task.notes }]
+    })
+    const todayContent = files.get(todayPath)?.lines.join("\n") ?? ""
+    let syncedToday
+    try {
+      syncedToday = await syncToday({
+        google: this.google,
+        access,
+        today,
+        list: currentTodayList,
+        sources,
+        copies: todayCopies,
+        content: todayContent,
+      })
+    } catch (e) {
+      for (const c of created) {
+        await this.google.deleteTask(access, c.listId, c.id).catch(() => {})
+      }
+      throw e
+    }
+    const copyLines = new Map(syncedToday.lines.map(({ id, text }) => [id, text]))
+    for (const task of taskLines(todayContent)) {
+      if (!task.todayCopy) continue
+      setLine(todayPath, task.line, copyLines.get(task.todayCopy.id) ?? null)
+      copyLines.delete(task.todayCopy.id)
+    }
+    for (const text of copyLines.values()) appendLine(todayPath, text)
+    for (const [path, file] of files) {
+      if (!path.startsWith(folder + "/") || /\/index\.md$/i.test(path)) continue
+      const lines = file.lines.filter((line) => line !== null)
+      const sorted = sortTaskBlocks(lines)
+      if (lines.some((line, i) => line !== sorted[i])) {
+        file.lines = sorted
+        file.changed = true
+      }
+    }
+
+    /* 5. Один коммит со всеми правками заметок */
     const changes = [...files]
       .filter(([, f]) => f.changed)
       .map(([path, f]) => ({ path, content: f.lines.filter((l) => l !== null).join("\n") }))
@@ -506,6 +563,9 @@ export class TaskSync {
       }
     }
     this.store.set("map", next)
+    for (const { id } of syncedToday.stale) {
+      await this.google.deleteTask(access, syncedToday.list.id, id)
+    }
     return stats
   }
 }
