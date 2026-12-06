@@ -25,7 +25,7 @@ import {
   toGoogleDue,
 } from "./tasks-md.mjs"
 import { GoogleError } from "./google.mjs"
-import { calendarDate, syncToday, todaySource } from "./tasks-today.mjs"
+import { calendarDate, legacyTodayCopy, syncToday } from "./tasks-today.mjs"
 
 const SAME = (a, b) => a && b && a.title === b.title && a.done === b.done && a.due === b.due
 
@@ -286,16 +286,32 @@ export class TaskSync {
     const lists = await this.google.lists(access)
     const todayList = lists.find((l) => l.title.toLowerCase() === "today")
     const todayCopies = []
+    const savedCopies = this.store.get("todayCopies", {})
+    const copySources = new Map()
+    const saveCopySources = () => this.store.set("todayCopies", Object.fromEntries(copySources))
     const gTasks = new Map() // id -> { task, listId }
     for (const l of lists) {
       for (const t of await this.google.tasks(access, l.id)) {
         if (t.deleted) continue
-        if (l.id === todayList?.id && todaySource(t)) {
-          todayCopies.push(t)
+        const legacy = legacyTodayCopy(t)
+        const alreadyTracked = Object.hasOwn(savedCopies, t.id)
+        const sourceId = alreadyTracked ? savedCopies[t.id] : legacy?.sourceId
+        if (sourceId && (l.id === todayList?.id || alreadyTracked)) {
+          copySources.set(t.id, sourceId)
+        }
+        if (l.id === todayList?.id && sourceId) {
+          todayCopies.push({ task: t, sourceId, legacy })
           continue
         }
         gTasks.set(t.id, { task: t, listId: l.id })
       }
+    }
+    // Сохраняем старые привязки до очистки описаний в Google.
+    if (
+      copySources.size !== Object.keys(savedCopies).length ||
+      [...copySources].some(([id, sourceId]) => savedCopies[id] !== sourceId)
+    ) {
+      saveCopySources()
     }
     const listByTitle = new Map(lists.map((l) => [l.title.toLowerCase(), l]))
     const defaultList =
@@ -498,7 +514,12 @@ export class TaskSync {
       const current = next[id]
       const original = gTasks.get(id)
       const listId = current?.listId ?? original.listId
-      if (listId === currentTodayList?.id || original?.task.hidden || todaySource(original?.task)) {
+      if (
+        listId === currentTodayList?.id ||
+        original?.task.hidden ||
+        copySources.has(id) ||
+        (original && legacyTodayCopy(original.task))
+      ) {
         return []
       }
       return [{ id, ...(current?.base ?? gFields(original.task)), notes: original?.task.notes }]
@@ -514,6 +535,10 @@ export class TaskSync {
         sources,
         copies: todayCopies,
         content: todayContent,
+        remember: (id, sourceId) => {
+          copySources.set(id, sourceId)
+          saveCopySources()
+        },
       })
     } catch (e) {
       for (const c of created) {
@@ -565,7 +590,9 @@ export class TaskSync {
     this.store.set("map", next)
     for (const { id } of syncedToday.stale) {
       await this.google.deleteTask(access, syncedToday.list.id, id)
+      copySources.delete(id)
     }
+    if (syncedToday.stale.length) saveCopySources()
     return stats
   }
 }

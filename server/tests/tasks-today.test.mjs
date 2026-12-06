@@ -2,7 +2,6 @@ import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
 import test from "node:test"
 import { sortTaskBlocks, taskLines, toGoogleDue } from "../src/tasks-md.mjs"
-import { todaySource } from "../src/tasks-today.mjs"
 import { TaskSync } from "../src/tasksync.mjs"
 
 const today = "2026-12-06"
@@ -64,7 +63,10 @@ test("Today copies survive a retry, sync their own checkboxes and expire by Mosc
       task("later", "Later", date("07")),
       task("now", "Now", date("06")),
     ]],
-    ["today", [task("manual", "Manual", null)]],
+    ["today", [
+      { ...task("manual", "Manual", null), notes: "Manual description" },
+      { ...task("legacy-now", "Now", date("06")), notes: "[[kb-api:today:now]]\nOriginal description" },
+    ]],
   ])
   let timestamp = Date.parse("2026-12-05T22:00:00Z")
   let failCommit = true
@@ -114,15 +116,18 @@ test("Today copies survive a retry, sync their own checkboxes and expire by Mosc
   })
 
   await assert.rejects(sync.run(), /Заметки изменились/)
-  assert.equal(created, 2)
+  assert.equal(created, 1)
   await sync.run()
-  assert.equal(created, 2)
+  assert.equal(created, 1)
   assert.deepEqual(titles(files.get("Задачи/Work.md")), ["Now", "Later", "Finished"])
   assert.deepEqual(titles(files.get("Задачи/Today.md")), ["Now", "Manual", "Finished"])
   await sync.run()
   assert.equal(commits, 1)
 
-  const copy = remote.get("today").find((item) => todaySource(item) === "now")
+  const copy = remote.get("today").find(({ id }) => id === "legacy-now")
+  assert.equal(copy.notes, "Original description")
+  assert.equal(remote.get("today").find(({ id }) => id === "manual").notes, "Manual description")
+  assert.ok(remote.get("today").every(({ notes }) => !notes?.includes("[[kb-api:today:")))
   assert.match(files.get("Задачи/Today.md"), /- \[ \] Now/)
   files.set("Задачи/Today.md", files.get("Задачи/Today.md").replace("- [ ] Now", "- [x] Now"))
   await sync.run()
@@ -131,8 +136,8 @@ test("Today copies survive a retry, sync their own checkboxes and expire by Mosc
 
   timestamp = Date.parse("2026-12-06T22:00:00Z")
   await sync.run()
-  assert.equal(created, 3)
+  assert.equal(created, 2)
   assert.equal(deleted.length, 2)
-  assert.ok(deleted.every((id) => id.startsWith("copy-")))
+  assert.deepEqual(new Set(deleted), new Set(["copy-1", "legacy-now"]))
   assert.deepEqual(titles(files.get("Задачи/Today.md")), ["Later", "Manual"])
 })
