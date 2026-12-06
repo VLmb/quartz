@@ -9,6 +9,7 @@
   },
   "scripts": {
     "start": "node src/server.mjs",
+    "sync:tasks": "node src/sync-tasks-once.mjs",
     "test": "node --test tests/*.test.mjs"
   }
 }
